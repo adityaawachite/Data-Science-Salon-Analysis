@@ -1,17 +1,21 @@
 # %% [markdown]
 # # Salon Experiment & Causal Analysis
-# **Data status:** everything below runs on SIMULATED data with the four known quirks
-# (no-shows logged as cancels, messy service names, walk-ins without IDs, seasonality).
-# To use real data, replace `simulate_transactions()` and `simulate_ab()` with your loaders.
+# **Data status:** analyses below use simulated data with four known quirks:
+# no-shows logged as cancellations, inconsistent service names, walk-ins without
+# client IDs, and seasonality. Replace `simulate_transactions()` and
+# `simulate_ab()` with data-loading functions to analyze real extracts.
 
 # %%
-import re, difflib
-import numpy as np, pandas as pd
+import difflib
+import re
+
+import numpy as np
+import pandas as pd
 from scipy import stats
 import statsmodels.formula.api as smf
+from statsmodels.stats.multitest import multipletests
 from statsmodels.stats.power import NormalIndPower
 from statsmodels.stats.proportion import proportion_effectsize
-from statsmodels.stats.multitest import multipletests
 
 rng = np.random.default_rng(42)
 pd.set_option("display.width", 140)
@@ -26,18 +30,26 @@ outlets["tier"] = rng.choice(["A", "B", "C"], 22, p=[.3, .4, .3])
 
 VARIANTS = {
     "haircut": ["Hair Cut", "Haircut", "HAIRCUT - Women", "Hair cut (F)"],
-    "colour":  ["Hair Colour", "Hair Color", "Global colour", "HAIR COLOUR (global)"],
-    "facial":  ["Facial", "Face Clean-up", "Deluxe Facial", "facial "],
+    "colour": ["Hair Colour", "Hair Color", "Global colour", "HAIR COLOUR (global)"],
+    "facial": ["Facial", "Face Clean-up", "Deluxe Facial", "facial "],
     "massage": ["Head massage", "Head Massage ", "Body Massage", "Swedish massage"],
-    "bridal":  ["Bridal Package", "Bridal pkg", "Bridal makeup"],
+    "bridal": ["Bridal Package", "Bridal pkg", "Bridal makeup"],
 }
 CATS = list(VARIANTS)
 PRICE = {"haircut": 450, "colour": 2200, "facial": 1400, "massage": 1800, "bridal": 9000}
 SEASON = {10: 1.08, 11: 1.10, 12: 1.05, 1: 1.12, 2: 1.10, 3: 1.0,
           4: 1.03, 5: 1.02, 6: 0.92, 7: 0.90, 8: 0.95, 9: 1.0}
-LAUNCH = pd.Timestamp("2026-07-01")   # loyalty launch, Coimbatore outlets only
+LAUNCH = pd.Timestamp("2026-07-01")  # loyalty launch, Coimbatore outlets only
+
+
+def _require_positive_int(value, name):
+    if not isinstance(value, (int, np.integer)) or isinstance(value, (bool, np.bool_)) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+
 
 def simulate_transactions(n=300_000):
+    """Generate appointment-level data for the 22-outlet demonstration."""
+    _require_positive_int(n, "n")
     start, end = pd.Timestamp("2025-10-01"), pd.Timestamp("2026-09-30")
     days = (end - start).days + 1
     df = pd.DataFrame({
@@ -47,76 +59,92 @@ def simulate_transactions(n=300_000):
         "slot_hour": rng.integers(10, 20, n),
     }).merge(outlets, on="outlet_id", how="left")
 
-    walkin = rng.random(n) < 0.22                          # quirk 3
+    walkin = rng.random(n) < 0.22
     df["client_id"] = np.where(walkin, np.nan, rng.integers(1, 60_000, n))
     cat = rng.choice(CATS, n, p=[.5, .12, .2, .15, .03])
-    # quirk 2: each outlet has its own naming habit
+    # Each outlet has its own service-name convention.
     df["service_raw"] = [VARIANTS[c][o % len(VARIANTS[c])] for c, o in zip(cat, df.outlet_id)]
     df["slot_start"] = df.appt_date + pd.to_timedelta(df.slot_hour, unit="h")
 
-    # quirk 1: no-shows logged as cancellations
+    # Some no-shows are recorded as cancellations.
     cancelled = (~walkin) & (rng.random(n) < 0.16)
     true_noshow = cancelled & (rng.random(n) < 0.45)
     lag = np.where(true_noshow,
                    np.where(rng.random(n) < .7, -rng.uniform(0, 10, n), rng.uniform(0, .5, n)),
-                   rng.uniform(2, 72, n))                  # hours before slot
+                   rng.uniform(2, 72, n))  # hours before appointment
     df["status"] = np.where(cancelled, "cancelled", "completed")
     df["cancel_ts"] = np.where(cancelled, df.slot_start - pd.to_timedelta(lag, unit="h"), pd.NaT)
     df["cancel_ts"] = pd.to_datetime(df["cancel_ts"])
 
-    # quirk 4: seasonality (common) + true loyalty lift (+3%, treated after launch)
-    rev = np.array([PRICE[c] for c in cat]) * rng.lognormal(0, .25, n)
-    rev = rev * df.appt_date.dt.month.map(SEASON).values
-    rev = rev * np.where((df.region == "Coimbatore") & (df.appt_date >= LAUNCH), 1.03, 1.0)
-    df["revenue"] = np.where(cancelled, 0.0, rev)
+    # Shared seasonality plus a simulated 3% loyalty lift after launch in treated outlets.
+    revenue = np.array([PRICE[c] for c in cat]) * rng.lognormal(0, .25, n)
+    revenue *= df.appt_date.dt.month.map(SEASON).to_numpy()
+    revenue *= np.where((df.region == "Coimbatore") & (df.appt_date >= LAUNCH), 1.03, 1.0)
+    df["revenue"] = np.where(cancelled, 0.0, revenue)
     return df
 
+
 tx = simulate_transactions()
-print(tx.shape)
+print("Transaction data:", tx.shape)
 
 # %% [markdown]
 # ## 1. Cleaning: the three data quirks
 
 # %%
-# --- Quirk 1: reclassify no-show vs genuine cancellation -----------------
-NOSHOW_CUTOFF_MIN = 30   # judgement call; sensitivity-tested below
+NOSHOW_CUTOFF_MIN = 30
+
 
 def classify(df, cutoff_min=NOSHOW_CUTOFF_MIN):
+    """Classify recorded cancellations by time relative to the appointment."""
+    required = {"status", "slot_start", "cancel_ts"}
+    missing = required.difference(df.columns)
+    if missing:
+        raise ValueError(f"classify() requires columns: {', '.join(sorted(missing))}")
+    if cutoff_min < 0:
+        raise ValueError("cutoff_min must be non-negative")
     lag_min = (df.slot_start - df.cancel_ts).dt.total_seconds() / 60
     out = df.copy()
     out["no_show"] = (out.status == "cancelled") & (lag_min <= cutoff_min)
     out["early_cancel"] = (out.status == "cancelled") & (lag_min > cutoff_min)
     return out
 
-tx = classify(tx)
-print("raw cancel rate (ID'd):", (tx.status[tx.client_id.notna()] == "cancelled").mean().round(3))
-for c in (0, 30, 60):
-    t = classify(tx, c)
-    print(f"cutoff {c:>2} min -> no-show rate (ID'd): {t.no_show[t.client_id.notna()].mean():.3f}")
 
-# --- Quirk 2: service-name mapping --------------------------------------
+tx = classify(tx)
+identified = tx.client_id.notna()
+print("raw cancel rate (identified clients):",
+      (tx.loc[identified, "status"] == "cancelled").mean().round(3))
+for cutoff in (0, 30, 60):
+    classified = classify(tx, cutoff)
+    print(f"cutoff {cutoff:>2} min -> no-show rate (identified clients): "
+          f"{classified.loc[identified, 'no_show'].mean():.3f}")
+
 KEYS = {"hair cut": "haircut", "haircut": "haircut", "colour": "colour", "color": "colour",
         "facial": "facial", "face clean": "facial", "massage": "massage", "bridal": "bridal"}
 
-def map_service(s):
-    n = re.sub(r"[^a-z ]", "", str(s).lower()).strip()
-    for k, v in KEYS.items():
-        if k in n:
-            return v
-    close = difflib.get_close_matches(n, list(KEYS), n=1, cutoff=0.8)
+
+def map_service(service):
+    """Map inconsistent raw service labels to the five analysis categories."""
+    if pd.isna(service):
+        return "UNMAPPED"
+    normalized = re.sub(r"[^a-z ]", "", str(service).lower()).strip()
+    for key, category in KEYS.items():
+        if key in normalized:
+            return category
+    close = difflib.get_close_matches(normalized, list(KEYS), n=1, cutoff=0.8)
     return KEYS[close[0]] if close else "UNMAPPED"
+
 
 tx["service_cat"] = tx.service_raw.map(map_service)
 unmapped = (tx.service_cat == "UNMAPPED").mean()
-print("unmapped share:", round(unmapped, 4))
-assert unmapped < 0.01, "Review unmapped service names by hand"
-print(tx.groupby("service_cat").service_raw.nunique())   # eyeball mapping per outlet
+print("unmapped service share:", round(unmapped, 4))
+if unmapped >= 0.01:
+    raise ValueError("Review unmapped service names before analysis")
+print(tx.groupby("service_cat").service_raw.nunique())
 
-# --- Quirk 3: walk-ins have no client_id --------------------------------
 tx["is_walkin"] = tx.client_id.isna()
 print("walk-in share:", tx.is_walkin.mean().round(3))
-# Rule: walk-ins stay in visit-level revenue (DiD) but are dropped from
-# client-level and no-show metrics (they cannot book, so cannot no-show).
+# Walk-ins remain in visit-level revenue analyses but are excluded from
+# client-level and no-show measures because they cannot make appointments.
 
 # %% [markdown]
 # ## 2. Experiment design: power analysis
@@ -125,197 +153,282 @@ print("walk-in share:", tx.is_walkin.mean().round(3))
 p0, mde = 0.14, 0.02
 h = proportion_effectsize(p0, p0 - mde)
 n_arm = NormalIndPower().solve_power(effect_size=h, alpha=0.05, power=0.8, ratio=1.0)
-deff = 1 + (2.2 - 1) * 0.05            # bookings per client ~2.2, ICC ~0.05
-n_arm_adj = n_arm * deff
+deffect = 1 + (2.2 - 1) * 0.05  # design effect: ~2.2 bookings/client, ICC ~0.05
+n_arm_adj = n_arm * deffect
 weekly_eligible = 2000
-print(f"per arm: {n_arm:.0f}  (cluster-adjusted: {n_arm_adj:.0f})")
+print(f"per arm: {n_arm:.0f} (cluster-adjusted: {n_arm_adj:.0f})")
 print(f"weeks needed: {2 * n_arm_adj / weekly_eligible:.1f}")
-for m in (0.015, 0.02, 0.03):
-    hh = proportion_effectsize(p0, p0 - m)
-    nn = NormalIndPower().solve_power(effect_size=hh, alpha=.05, power=.8) * deff
-    print(f"MDE {m*100:.1f}pp -> {nn:.0f}/arm, {2*nn/weekly_eligible:.1f} weeks")
+for minimum_effect in (0.015, 0.02, 0.03):
+    effect_size = proportion_effectsize(p0, p0 - minimum_effect)
+    required = NormalIndPower().solve_power(effect_size=effect_size, alpha=.05, power=.8) * deffect
+    print(f"MDE {minimum_effect * 100:.1f}pp -> {required:.0f}/arm, "
+          f"{2 * required / weekly_eligible:.1f} weeks")
 
 # %% [markdown]
 # ## 3. A/B analysis on simulated test data
 
 # %%
 def simulate_ab(n_clients=5200):
-    c = pd.DataFrame({"client_id": np.arange(n_clients),
-                      "outlet_id": rng.integers(1, 23, n_clients),
-                      "is_new": rng.random(n_clients) < .30})
-    c["k_pre"] = np.where(c.is_new, 0, rng.poisson(3, n_clients))
-    u = rng.beta(1.4, 8.6, n_clients)                       # latent no-show propensity
-    c["pre_ns"] = np.where(c.k_pre > 0,
-                           rng.binomial(c.k_pre, u) / c.k_pre.clip(lower=1), np.nan)
-    c["u"] = u
-    c["arm"] = (rng.random(n_clients) < .5).astype(int)     # 1 = treatment
-    c = c.merge(outlets[["outlet_id", "tier"]], on="outlet_id")
+    """Generate client-randomized A/B bookings with known treatment effects."""
+    _require_positive_int(n_clients, "n_clients")
+    clients = pd.DataFrame({
+        "client_id": np.arange(n_clients),
+        "outlet_id": rng.integers(1, 23, n_clients),
+        "is_new": rng.random(n_clients) < .30,
+    })
+    clients["k_pre"] = np.where(clients.is_new, 0, rng.poisson(3, n_clients))
+    propensity = rng.beta(1.4, 8.6, n_clients)
+    clients["pre_ns"] = np.where(
+        clients.k_pre > 0,
+        rng.binomial(clients.k_pre, propensity) / clients.k_pre.clip(lower=1),
+        np.nan,
+    )
+    clients["u"] = propensity
+    clients["arm"] = (rng.random(n_clients) < .5).astype(int)  # 1 = treatment
+    clients = clients.merge(outlets[["outlet_id", "tier"]], on="outlet_id")
 
-    k = 1 + rng.poisson(1.2, n_clients)
-    b = c.loc[c.index.repeat(k)].reset_index(drop=True)
-    nb = len(b)
-    b["channel"] = rng.choice(["online", "phone"], nb, p=[.6, .4])
-    b["service_cat"] = rng.choice(CATS, nb, p=[.5, .12, .2, .15, .03])
-    b["weekend"] = rng.random(nb) < .35
-    b["stylist_band"] = rng.choice(["<1y", "1-3y", "3y+"], nb)
+    bookings_per_client = 1 + rng.poisson(1.2, n_clients)
+    bookings = clients.loc[clients.index.repeat(bookings_per_client)].reset_index(drop=True)
+    n_bookings = len(bookings)
+    bookings["channel"] = rng.choice(["online", "phone"], n_bookings, p=[.6, .4])
+    bookings["service_cat"] = rng.choice(CATS, n_bookings, p=[.5, .12, .2, .15, .03])
+    bookings["weekend"] = rng.random(n_bookings) < .35
+    bookings["stylist_band"] = rng.choice(["<1y", "1-3y", "3y+"], n_bookings)
 
-    red = np.where(b.channel == "online", .25, .08)         # planted heterogeneity
-    red = np.where(b.service_cat == "bridal", 0.0, red)
-    p_ns = b.u * (1 - b.arm * red)
-    b["noshow"] = (rng.random(nb) < p_ns).astype(int)
-    p_ec = .08 * (1 + .25 * b.arm)
-    b["early_cancel"] = ((b.noshow == 0) & (rng.random(nb) < p_ec)).astype(int)
-    b["completed"] = 1 - b.noshow - b.early_cancel
-    b["revenue"] = b.completed * np.array([PRICE[x] for x in b.service_cat]) * rng.lognormal(0, .25, nb)
-    return b
+    reduction = np.where(bookings.channel == "online", .25, .08)
+    reduction = np.where(bookings.service_cat == "bridal", 0.0, reduction)
+    no_show_probability = bookings.u * (1 - bookings.arm * reduction)
+    bookings["noshow"] = (rng.random(n_bookings) < no_show_probability).astype(int)
+    early_cancel_probability = .08 * (1 + .25 * bookings.arm)
+    bookings["early_cancel"] = ((bookings.noshow == 0) &
+                                (rng.random(n_bookings) < early_cancel_probability)).astype(int)
+    bookings["completed"] = 1 - bookings.noshow - bookings.early_cancel
+    bookings["revenue"] = (bookings.completed *
+                           np.array([PRICE[category] for category in bookings.service_cat]) *
+                           rng.lognormal(0, .25, n_bookings))
+    return bookings
+
 
 ab = simulate_ab()
-print(ab.shape, ab.client_id.nunique())
+print("A/B data:", ab.shape, "clients:", ab.client_id.nunique())
 
-# %%
-# --- SRM check -------------------------------------------------------------
-counts = ab.groupby("arm").client_id.nunique()
-chi2, p_srm = stats.chisquare(counts.values)                # H0: 50/50
+# SRM check: compare client allocations with the expected 50/50 split.
+counts = ab.groupby("arm").client_id.nunique().reindex([0, 1], fill_value=0)
+if (counts == 0).any():
+    raise ValueError("SRM check requires clients in both experiment arms")
+chi2, p_srm = stats.chisquare(counts.to_numpy())
 print(counts.to_dict(), f"SRM p = {p_srm:.3f}", "-> OK" if p_srm > 0.001 else "-> SRM ALARM")
 
-# --- Balance (standardised mean differences) ---------------------------
+# Balance diagnostics (standardized mean differences) at the client level.
 cl = ab.drop_duplicates("client_id")
-def smd(x, a):
-    m1, m0 = x[a == 1].mean(), x[a == 0].mean()
-    s = np.sqrt((x[a == 1].var() + x[a == 0].var()) / 2)
-    return (m1 - m0) / s
-bal = {"is_new": smd(cl.is_new.astype(float), cl.arm),
-       "pre_ns": smd(cl.pre_ns.dropna(), cl.arm[cl.pre_ns.notna()]),
-       "k_pre": smd(cl.k_pre.astype(float), cl.arm)}
-print(pd.Series(bal).round(3))          # want all |SMD| < 0.1
 
-# %%
-# --- Effect: LPM, cluster-robust by client ---------------------------------
-m = smf.ols("noshow ~ arm", ab).fit(cov_type="cluster", cov_kwds={"groups": ab.client_id})
-print(m.summary().tables[1])
 
-# --- Welch t-test on client-level no-show rate ------------------------------
-g = ab.groupby(["client_id", "arm"]).agg(ns=("noshow", "sum"), n=("noshow", "size")).reset_index()
-g["rate"] = g.ns / g.n
-t, pval = stats.ttest_ind(g.rate[g.arm == 1], g.rate[g.arm == 0], equal_var=False)
-print(f"Welch t = {t:.2f}, p = {pval:.4f}")
+def smd(values, arm):
+    treated = values[arm == 1]
+    control = values[arm == 0]
+    if treated.empty or control.empty:
+        return np.nan
+    pooled_sd = np.sqrt((treated.var() + control.var()) / 2)
+    if not np.isfinite(pooled_sd) or pooled_sd == 0:
+        return 0.0 if treated.mean() == control.mean() else np.nan
+    return (treated.mean() - control.mean()) / pooled_sd
 
-# --- Client-level bootstrap of the booking-level risk difference ------------
-def boot_rd(g, B=2000):
-    tr, co = g[g.arm == 1], g[g.arm == 0]
-    out = np.empty(B)
+
+history = cl.pre_ns.notna()
+balance = {
+    "is_new": smd(cl.is_new.astype(float), cl.arm),
+    "pre_ns": smd(cl.loc[history, "pre_ns"], cl.loc[history, "arm"]),
+    "k_pre": smd(cl.k_pre.astype(float), cl.arm),
+}
+print(pd.Series(balance).round(3))  # target: absolute SMD below 0.1
+
+# Cluster-robust linear probability model, with standard errors clustered by client.
+model = smf.ols("noshow ~ arm", ab).fit(cov_type="cluster", cov_kwds={"groups": ab.client_id})
+print(model.summary().tables[1])
+
+# Welch test on client-level no-show rates.
+client_rates = (ab.groupby(["client_id", "arm"])
+                .agg(ns=("noshow", "sum"), n=("noshow", "size")).reset_index())
+client_rates["rate"] = client_rates.ns / client_rates.n
+t_stat, p_value = stats.ttest_ind(client_rates.loc[client_rates.arm == 1, "rate"],
+                                  client_rates.loc[client_rates.arm == 0, "rate"],
+                                  equal_var=False)
+print(f"Welch t = {t_stat:.2f}, p = {p_value:.4f}")
+
+
+def boot_rd(client_data, B=2000):
+    """Client bootstrap CI for the booking-level risk difference."""
+    _require_positive_int(B, "B")
+    treated = client_data.loc[client_data.arm == 1]
+    control = client_data.loc[client_data.arm == 0]
+    if treated.empty or control.empty:
+        raise ValueError("Bootstrap requires observations in both experiment arms")
+    estimates = np.empty(B)
     for i in range(B):
-        a = rng.integers(0, len(tr), len(tr)); b = rng.integers(0, len(co), len(co))
-        out[i] = tr.ns.values[a].sum() / tr.n.values[a].sum() - co.ns.values[b].sum() / co.n.values[b].sum()
-    return np.percentile(out, [2.5, 97.5])
-print("bootstrap 95% CI for risk difference:", boot_rd(g).round(4))
+        treated_idx = rng.integers(0, len(treated), len(treated))
+        control_idx = rng.integers(0, len(control), len(control))
+        estimates[i] = (treated.ns.to_numpy()[treated_idx].sum() /
+                        treated.n.to_numpy()[treated_idx].sum() -
+                        control.ns.to_numpy()[control_idx].sum() /
+                        control.n.to_numpy()[control_idx].sum())
+    return np.percentile(estimates, [2.5, 97.5])
 
-# --- Guardrails -------------------------------------------------------------
-for y in ("early_cancel", "revenue"):
-    mm = smf.ols(f"{y} ~ arm", ab).fit(cov_type="cluster", cov_kwds={"groups": ab.client_id})
-    print(y, round(mm.params["arm"], 4), mm.conf_int().loc["arm"].round(4).tolist())
+
+print("bootstrap 95% CI for risk difference:", boot_rd(client_rates).round(4))
+
+# Guardrails: early cancellation and revenue, with client-clustered standard errors.
+for outcome in ("early_cancel", "revenue"):
+    guardrail = smf.ols(f"{outcome} ~ arm", ab).fit(
+        cov_type="cluster", cov_kwds={"groups": ab.client_id})
+    print(outcome, round(guardrail.params["arm"], 4),
+          guardrail.conf_int().loc["arm"].round(4).tolist())
 
 # %% [markdown]
-# ## 4. Difference-in-differences for last quarter's loyalty launch
+# ## 4. Difference-in-differences for the loyalty launch
 
 # %%
-vis = tx[(tx.status == "completed")].copy()        # walk-ins INCLUDED (visit-level)
+vis = tx.loc[tx.status == "completed"].copy()  # walk-ins included for visit-level outcomes
 vis["week"] = vis.appt_date.dt.to_period("W").dt.start_time
 vis["treated"] = (vis.region == "Coimbatore").astype(int)
 vis["post"] = (vis.week >= LAUNCH).astype(int)
 
 panel = (vis.groupby(["outlet_id", "treated", "week", "post"])
-            .agg(rev_pv=("revenue", "mean"), visits=("revenue", "size")).reset_index())
+         .agg(rev_pv=("revenue", "mean"), visits=("revenue", "size")).reset_index())
 panel["log_rev"] = np.log(panel.rev_pv)
 panel["t"] = (panel.week - panel.week.min()).dt.days // 7
 
-# Naive before/after (Coimbatore only) -- shows why we need a control
-q = panel[(panel.treated == 1) & (panel.week >= "2026-04-01")]
-naive = q[q.post == 1].rev_pv.mean() - q[q.post == 0].rev_pv.mean()
+# Naive before/after comparison in treated outlets, restricted to the recent quarter.
+recent_treated = panel[(panel.treated == 1) & (panel.week >= "2026-04-01")]
+naive = (recent_treated.loc[recent_treated.post == 1, "rev_pv"].mean() -
+         recent_treated.loc[recent_treated.post == 0, "rev_pv"].mean())
 print("naive before/after (treated only):", round(naive, 1))
 
-# TWFE DiD, clustered by outlet
+# Two-way fixed-effects DiD, clustered by outlet.
 did = smf.ols("rev_pv ~ treated:post + C(outlet_id) + C(week)", panel).fit(
     cov_type="cluster", cov_kwds={"groups": panel.outlet_id})
-print("DiD (Rs):", round(did.params["treated:post"], 1), did.conf_int().loc["treated:post"].round(1).tolist())
-did_l = smf.ols("log_rev ~ treated:post + C(outlet_id) + C(week)", panel).fit(
+print("DiD (Rs):", round(did.params["treated:post"], 1),
+      did.conf_int().loc["treated:post"].round(1).tolist())
+did_log = smf.ols("log_rev ~ treated:post + C(outlet_id) + C(week)", panel).fit(
     cov_type="cluster", cov_kwds={"groups": panel.outlet_id})
-print("DiD (% effect):", round(100 * did_l.params["treated:post"], 2))
+print("DiD (% effect, log-point approximation):", round(100 * did_log.params["treated:post"], 2))
 
-# Few clusters (22) -> outlet-level bootstrap on a collapsed 2x2 DiD
-def did_2x2(p, B=2000):
-    o = p.groupby(["outlet_id", "treated", "post"]).rev_pv.mean().unstack("post").reset_index()
-    o["d"] = o[1] - o[0]
-    tr, co = o.d[o.treated == 1].values, o.d[o.treated == 0].values
-    est = tr.mean() - co.mean()
-    bs = [rng.choice(tr, len(tr)).mean() - rng.choice(co, len(co)).mean() for _ in range(B)]
-    return est, np.percentile(bs, [2.5, 97.5])
-est, ci = did_2x2(panel)
-print(f"outlet-bootstrap DiD: {est:.1f}, CI {ci.round(1)}")
 
-# %%
-# --- Parallel trends: event study + pre-period slope test ------------------
+def did_2x2(panel_data, B=2000):
+    """Outlet bootstrap CI for a collapsed two-period, two-group DiD."""
+    _require_positive_int(B, "B")
+    required = {"outlet_id", "treated", "post", "rev_pv"}
+    missing = required.difference(panel_data.columns)
+    if missing:
+        raise ValueError(f"did_2x2() requires columns: {', '.join(sorted(missing))}")
+    outlet_period = (panel_data.groupby(["outlet_id", "treated", "post"])
+                     .rev_pv.mean().unstack("post"))
+    if 0 not in outlet_period.columns or 1 not in outlet_period.columns:
+        raise ValueError("DiD bootstrap requires observations in both pre and post periods")
+    outlet_period = outlet_period.dropna(subset=[0, 1]).reset_index()
+    outlet_period["change"] = outlet_period[1] - outlet_period[0]
+    treated = outlet_period.loc[outlet_period.treated == 1, "change"].to_numpy()
+    control = outlet_period.loc[outlet_period.treated == 0, "change"].to_numpy()
+    if len(treated) == 0 or len(control) == 0:
+        raise ValueError("DiD bootstrap requires outlets in both treatment groups")
+    estimate = treated.mean() - control.mean()
+    bootstrap = [rng.choice(treated, len(treated)).mean() -
+                 rng.choice(control, len(control)).mean() for _ in range(B)]
+    return estimate, np.percentile(bootstrap, [2.5, 97.5])
+
+
+estimate, ci = did_2x2(panel)
+print(f"outlet-bootstrap DiD: {estimate:.1f}, CI {ci.round(1)}")
+
+# Parallel-trends diagnostics: event study and pre-period differential slope test.
 panel["rel_bin"] = ((panel.week - LAUNCH).dt.days // 7 // 4).astype(int)
-es = smf.ols("rev_pv ~ treated:C(rel_bin, Treatment(reference=-1)) + C(outlet_id) + C(week)",
-             panel).fit(cov_type="cluster", cov_kwds={"groups": panel.outlet_id})
-es_coefs = es.params.filter(like="treated:")
-print(es_coefs.round(1))        # pre-launch bins should hover near 0
+event_study = smf.ols(
+    "rev_pv ~ treated:C(rel_bin, Treatment(reference=-1)) + C(outlet_id) + C(week)",
+    panel,
+).fit(cov_type="cluster", cov_kwds={"groups": panel.outlet_id})
+event_coefs = event_study.params.filter(like="treated:")
+print(event_coefs.round(1))  # pre-launch coefficients should be near zero
 
-pre = panel[panel.post == 0]
-pt = smf.ols("rev_pv ~ treated:t + C(outlet_id) + C(week)", pre).fit(
-    cov_type="cluster", cov_kwds={"groups": pre.outlet_id})
-print("pre-trend slope (Rs/week):", round(pt.params["treated:t"], 2), "p =", round(pt.pvalues["treated:t"], 3))
-# Low power with 22 outlets: passing is not proof.
+pre_period = panel.loc[panel.post == 0]
+pretrend = smf.ols("rev_pv ~ treated:t + C(outlet_id) + C(week)", pre_period).fit(
+    cov_type="cluster", cov_kwds={"groups": pre_period.outlet_id})
+print("pre-trend slope (Rs/week):", round(pretrend.params["treated:t"], 2),
+      "p =", round(pretrend.pvalues["treated:t"], 3))
+# With only 22 outlets, failure to reject a pre-trend is not proof of parallel trends.
 
 # %% [markdown]
 # ## 5. Segmentation
 
 # %%
-# A/B segments (risk difference, cluster-robust), BH-corrected
-rows = []
-for col in ["channel", "is_new", "service_cat", "tier", "weekend", "stylist_band"]:
-    for lvl, d in ab.groupby(col):
-        if d.arm.nunique() < 2 or len(d) < 300:
+# A/B segment risk differences with client-clustered standard errors and BH correction.
+segment_rows = []
+for column in ["channel", "is_new", "service_cat", "tier", "weekend", "stylist_band"]:
+    for level, subset in ab.groupby(column):
+        if subset.arm.nunique() < 2 or len(subset) < 300:
             continue
-        r = smf.ols("noshow ~ arm", d).fit(cov_type="cluster", cov_kwds={"groups": d.client_id})
-        lo, hi = r.conf_int().loc["arm"]
-        rows.append((col, lvl, len(d), r.params["arm"], lo, hi, r.pvalues["arm"]))
-seg = pd.DataFrame(rows, columns=["segment", "level", "n", "effect", "lo", "hi", "p"])
-seg["p_bh"] = multipletests(seg.p, method="fdr_bh")[1]
-print(seg.round(3).sort_values("effect"))
+        result = smf.ols("noshow ~ arm", subset).fit(
+            cov_type="cluster", cov_kwds={"groups": subset.client_id})
+        low, high = result.conf_int().loc["arm"]
+        segment_rows.append((column, level, len(subset), result.params["arm"],
+                             low, high, result.pvalues["arm"]))
+segments = pd.DataFrame(segment_rows,
+                        columns=["segment", "level", "n", "effect", "lo", "hi", "p"])
+if not segments.empty:
+    segments["p_bh"] = multipletests(segments.p, method="fdr_bh")[1]
+    print(segments.round(3).sort_values("effect"))
+else:
+    print("No segments met the minimum sample-size and arm-coverage requirements.")
 
-# DiD by service category (collapsed per outlet-week-cat)
-cat_panel = (vis.groupby(["outlet_id", "treated", "week", "post", "service_cat"])
-                .revenue.mean().rename("rev_pv").reset_index())
-for c, d in cat_panel.groupby("service_cat"):
-    e, ci_c = did_2x2(d, B=500)
-    print(f"{c:8s} DiD {e:8.1f}  CI {ci_c.round(0)}")
+# DiD by service category, collapsed to outlet-week-category means.
+category_panel = (vis.groupby(["outlet_id", "treated", "week", "post", "service_cat"])
+                  .revenue.mean().rename("rev_pv").reset_index())
+for category, subset in category_panel.groupby("service_cat"):
+    try:
+        category_estimate, category_ci = did_2x2(subset, B=500)
+    except ValueError as error:
+        print(f"{category:8s} DiD unavailable: {error}")
+        continue
+    print(f"{category:8s} DiD {category_estimate:8.1f}  CI {category_ci.round(0)}")
 
 # %% [markdown]
-# ## 6. CUPED / regression adjustment: how much shorter could the test be?
+# ## 6. CUPED and regression adjustment
 
 # %%
-cli = ab.groupby("client_id").agg(y=("noshow", "mean"), arm=("arm", "first"),
-                                   x=("pre_ns", "first"), outlet=("outlet_id", "first")).reset_index()
-cli["has_hist"] = cli.x.notna().astype(int)
-cli["x_f"] = cli.x.fillna(cli.x.mean())          # no history -> mean (+ flag in regression)
+client = (ab.groupby("client_id")
+          .agg(y=("noshow", "mean"), arm=("arm", "first"),
+               x=("pre_ns", "first"), outlet=("outlet_id", "first")).reset_index())
+client["has_hist"] = client.x.notna().astype(int)
+pre_mean = client.x.mean()
+if pd.isna(pre_mean):
+    pre_mean = 0.0
+client["x_f"] = client.x.fillna(pre_mean)
 
-theta = np.cov(cli.y, cli.x_f)[0, 1] / cli.x_f.var()
-cli["y_cuped"] = cli.y - theta * (cli.x_f - cli.x_f.mean())
+x_variance = client.x_f.var()
+if not np.isfinite(x_variance) or x_variance == 0:
+    theta = 0.0
+else:
+    theta = np.cov(client.y, client.x_f)[0, 1] / x_variance
+client["y_cuped"] = client.y - theta * (client.x_f - client.x_f.mean())
 
-def se_diff(y, a):
-    return np.sqrt(y[a == 1].var() / (a == 1).sum() + y[a == 0].var() / (a == 0).sum())
 
-se_raw, se_cup = se_diff(cli.y, cli.arm), se_diff(cli.y_cuped, cli.arm)
-var_ratio = (se_cup / se_raw) ** 2
+def se_diff(outcome, arm):
+    """Unadjusted independent-arm standard error for a client-level mean difference."""
+    treated = outcome[arm == 1]
+    control = outcome[arm == 0]
+    if treated.empty or control.empty:
+        raise ValueError("Standard error requires observations in both experiment arms")
+    return np.sqrt(treated.var() / len(treated) + control.var() / len(control))
+
+
+se_raw, se_cuped = se_diff(client.y, client.arm), se_diff(client.y_cuped, client.arm)
+variance_ratio = (se_cuped / se_raw) ** 2 if se_raw > 0 else np.nan
 base_weeks = 6.0
-print(f"theta={theta:.3f}  variance ratio={var_ratio:.3f}")
-print(f"test length: {base_weeks:.1f} wk -> {base_weeks * var_ratio:.1f} wk "
-      f"(saves ~{(1 - var_ratio) * base_weeks * 7:.0f} days)")
+print(f"theta={theta:.3f}  variance ratio={variance_ratio:.3f}")
+print(f"estimated test length: {base_weeks:.1f} wk -> {base_weeks * variance_ratio:.1f} wk "
+      f"(saves ~{(1 - variance_ratio) * base_weeks * 7:.0f} days)")
 
-# Regression adjustment (same idea, adds outlet + history flag)
-ra = smf.ols("y ~ arm + x_f + has_hist + C(outlet)", cli).fit(cov_type="HC1")
-print("RA effect:", round(ra.params["arm"], 4), ra.conf_int().loc["arm"].round(4).tolist())
+# Regression adjustment: CUPED covariate, history indicator, and outlet fixed effects.
+regression_adjusted = smf.ols("y ~ arm + x_f + has_hist + C(outlet)", client).fit(cov_type="HC1")
+print("RA effect:", round(regression_adjusted.params["arm"], 4),
+      regression_adjusted.conf_int().loc["arm"].round(4).tolist())
 
-# Revenue per visit, secondary metric: much stronger pre-period correlation in real data.
-# Repeat the same steps with pre-period revenue per visit as x.
+# Revenue per visit can be analyzed similarly when a pre-period revenue covariate is available.
